@@ -18,18 +18,24 @@
 
 .PARAMETER SkipDriverPackage
     Do not remove the published hpanalyticscomp.inf DriverStore package via pnputil.
+
+.PARAMETER RemoveSupportAssistant
+    Also detect and uninstall HP Support Assistant / HP Support Solutions Framework, the parent
+    software that silently redelivers HP Touchpoint Analytics. Off by default because it removes
+    more than the analytics telemetry component (driver updates, warranty checks, diagnostics).
 #>
 [CmdletBinding()]
 param(
     [switch]$Delete,
     [switch]$SkipUninstaller,
-    [switch]$SkipDriverPackage
+    [switch]$SkipDriverPackage,
+    [switch]$RemoveSupportAssistant
 )
 
 Set-StrictMode -Off
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 
 if ($env:OS -notlike '*Windows*' -and -not $IsWindows) {
     Write-Output "ERROR: This script supports Windows endpoints only."
@@ -41,6 +47,13 @@ $DisplayNamePattern = 'HP\s*Touchpoint\s*Analytics|HP\s*Insights\s*Analytics'
 $TaskNamePattern = 'touchpoint.*analytics|hp.*insights.*analytics'
 $DriverInfNamePattern = 'hpanalyticscomp\.inf'
 $InstallFolderNamePattern = 'touchpoint.*analytics|insights.*analytics'
+$HPSADisplayNamePattern = 'HP Support Assistant|HP Support Solutions Framework'
+$HPSARegistryKeys = @(
+    'HKLM:\SOFTWARE\WOW6432Node\HP\HPActiveSupport',
+    'HKLM:\SOFTWARE\WOW6432Node\Hewlett-Packard\HPActiveSupport',
+    'HKLM:\SOFTWARE\HP\HPActiveSupport',
+    'HKLM:\SOFTWARE\Hewlett-Packard\HPActiveSupport'
+)
 
 function Write-Result {
     param(
@@ -137,6 +150,39 @@ function Get-TouchpointInstallFolders {
     return $folders
 }
 
+function Get-HPSupportAssistantUninstallEntries {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    foreach ($path in $paths) {
+        Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.DisplayName -match $HPSADisplayNamePattern }
+    }
+}
+
+function Get-HPSupportAssistantUninstallerPaths {
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+    $vendorFolders = @('HP\HP Support Framework', 'Hewlett-Packard\HP Support Framework')
+
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($root in $roots) {
+        foreach ($vendor in $vendorFolders) {
+            $exe = Join-Path $root (Join-Path $vendor 'UninstallHPSA.exe')
+            if (Test-Path -LiteralPath $exe) {
+                [void]$paths.Add($exe)
+            }
+        }
+    }
+
+    return $paths
+}
+
+function Get-HPSupportAssistantPresentRegistryKeys {
+    $HPSARegistryKeys | Where-Object { Test-Path -LiteralPath $_ }
+}
+
 function Get-SilentUninstallArguments {
     param(
         [string]$Exe,
@@ -204,6 +250,64 @@ function Invoke-UninstallEntryAction {
     catch {
         Write-Result -Type 'Uninstaller' -Status 'FAILED' -Path $displayName -Detail $_.Exception.Message
         $Stats.Value.FailedUninstalls++
+    }
+}
+
+function Invoke-HPSAUninstallerAction {
+    param(
+        [string]$ExePath,
+        [ref]$Stats
+    )
+
+    if (-not $Delete) {
+        Write-Result -Type 'HPSA-Uninstaller' -Status 'WOULD RUN' -Path $ExePath
+        $Stats.Value.WouldRunUninstalls++
+        return
+    }
+
+    try {
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path -match 'HP Support (Assistant|Framework)' } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+        $proc = Start-Process -FilePath $ExePath -ArgumentList '/s /v/qn UninstallKeepPreferences=FALSE' -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        if ($proc.ExitCode -ne 0) {
+            throw "Uninstaller exited with code $($proc.ExitCode)"
+        }
+
+        Write-Result -Type 'HPSA-Uninstaller' -Status 'RAN' -Path $ExePath
+        $Stats.Value.RanUninstalls++
+    }
+    catch {
+        Write-Result -Type 'HPSA-Uninstaller' -Status 'FAILED' -Path $ExePath -Detail $_.Exception.Message
+        $Stats.Value.FailedUninstalls++
+    }
+}
+
+function Invoke-RegistryKeyAction {
+    param(
+        [string]$Path,
+        [ref]$Stats
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    if (-not $Delete) {
+        Write-Result -Type 'RegistryKey' -Status 'WOULD REMOVE' -Path $Path
+        $Stats.Value.WouldRemoveRegistryKeys++
+        return
+    }
+
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        Write-Result -Type 'RegistryKey' -Status 'REMOVED' -Path $Path
+        $Stats.Value.RemovedRegistryKeys++
+    }
+    catch {
+        Write-Result -Type 'RegistryKey' -Status 'FAILED' -Path $Path -Detail $_.Exception.Message
+        $Stats.Value.FailedRegistryKeys++
     }
 }
 
@@ -342,14 +446,26 @@ $scheduledTasks = @(Get-TouchpointScheduledTasks)
 $driverPackages = if ($SkipDriverPackage) { @() } else { @(Get-TouchpointDriverPackages) }
 $installFolders = @(Get-TouchpointInstallFolders)
 
+$hpsaUninstallEntries = if ($RemoveSupportAssistant) { @(Get-HPSupportAssistantUninstallEntries) } else { @() }
+$hpsaUninstallerPaths = if ($RemoveSupportAssistant) { @(Get-HPSupportAssistantUninstallerPaths) } else { @() }
+$hpsaRegistryKeys = if ($RemoveSupportAssistant) { @(Get-HPSupportAssistantPresentRegistryKeys) } else { @() }
+
 Write-Output ("Services found: {0}" -f $services.Count)
 Write-Output ("Uninstall entries found: {0}{1}" -f $uninstallEntries.Count, $(if ($SkipUninstaller) { ' (skipped)' } else { '' }))
 Write-Output ("Scheduled tasks found: {0}" -f $scheduledTasks.Count)
 Write-Output ("DriverStore packages found: {0}{1}" -f $driverPackages.Count, $(if ($SkipDriverPackage) { ' (skipped)' } else { '' }))
 Write-Output ("Install folders found: {0}" -f $installFolders.Count)
+if ($RemoveSupportAssistant) {
+    Write-Output ("HP Support Assistant uninstall entries found: {0}" -f $hpsaUninstallEntries.Count)
+    Write-Output ("HP Support Assistant leftover registry keys found: {0}" -f $hpsaRegistryKeys.Count)
+}
 Write-Output ''
 
-if ($services.Count -eq 0 -and $uninstallEntries.Count -eq 0 -and $scheduledTasks.Count -eq 0 -and $driverPackages.Count -eq 0 -and $installFolders.Count -eq 0) {
+$nothingFound = $services.Count -eq 0 -and $uninstallEntries.Count -eq 0 -and $scheduledTasks.Count -eq 0 `
+    -and $driverPackages.Count -eq 0 -and $installFolders.Count -eq 0 -and $hpsaUninstallEntries.Count -eq 0 `
+    -and $hpsaUninstallerPaths.Count -eq 0 -and $hpsaRegistryKeys.Count -eq 0
+
+if ($nothingFound) {
     Write-Output 'No HP Touchpoint Analytics components detected on this system.'
     return
 }
@@ -370,6 +486,9 @@ $stats = @{
     WouldRemoveFolders   = 0
     RemovedFolders       = 0
     FailedFolders        = 0
+    WouldRemoveRegistryKeys = 0
+    RemovedRegistryKeys     = 0
+    FailedRegistryKeys      = 0
 }
 
 foreach ($entry in $uninstallEntries) {
@@ -392,6 +511,22 @@ foreach ($folder in $installFolders) {
     Invoke-FolderAction -Path $folder -Stats ([ref]$stats)
 }
 
+if ($RemoveSupportAssistant) {
+    foreach ($entry in $hpsaUninstallEntries) {
+        Invoke-UninstallEntryAction -Entry $entry -Stats ([ref]$stats)
+    }
+
+    if ($hpsaUninstallEntries.Count -eq 0) {
+        foreach ($exePath in $hpsaUninstallerPaths) {
+            Invoke-HPSAUninstallerAction -ExePath $exePath -Stats ([ref]$stats)
+        }
+    }
+
+    foreach ($key in $hpsaRegistryKeys) {
+        Invoke-RegistryKeyAction -Path $key -Stats ([ref]$stats)
+    }
+}
+
 Write-Output ''
 Write-Output '=== Summary ==='
 if ($Delete) {
@@ -400,6 +535,9 @@ if ($Delete) {
     Write-Output ("Scheduled tasks removed: {0}; failed: {1}" -f $stats.RemovedTasks, $stats.FailedTasks)
     Write-Output ("Driver packages removed: {0}; failed: {1}" -f $stats.RemovedDrivers, $stats.FailedDrivers)
     Write-Output ("Folders removed: {0}; failed: {1}" -f $stats.RemovedFolders, $stats.FailedFolders)
+    if ($RemoveSupportAssistant) {
+        Write-Output ("HP Support Assistant registry keys removed: {0}; failed: {1}" -f $stats.RemovedRegistryKeys, $stats.FailedRegistryKeys)
+    }
 }
 else {
     Write-Output ("Uninstallers would run: {0}" -f $stats.WouldRunUninstalls)
@@ -407,5 +545,8 @@ else {
     Write-Output ("Scheduled tasks would remove: {0}" -f $stats.WouldRemoveTasks)
     Write-Output ("Driver packages would remove: {0}" -f $stats.WouldRemoveDrivers)
     Write-Output ("Folders would remove: {0}" -f $stats.WouldRemoveFolders)
+    if ($RemoveSupportAssistant) {
+        Write-Output ("HP Support Assistant registry keys would remove: {0}" -f $stats.WouldRemoveRegistryKeys)
+    }
     Write-Output 'No changes made. Re-run with -Delete to remove matched items.'
 }

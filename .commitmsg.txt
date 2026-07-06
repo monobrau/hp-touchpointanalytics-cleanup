@@ -1,0 +1,8 @@
+Add -RemoveSupportAssistant to stop recurring false-positive alerts
+
+HP Touchpoint Analytics is a known SentinelOne/Barracuda XDR false
+positive (sc.exe starting the service looks like suspicious process
+behavior), but HP Support Assistant silently redelivers it after a
+one-time cleanup. Add an opt-in switch to also uninstall HP Support
+Assistant / HP Support Solutions Framework and clean up its leftover
+registry keys so the alert doesn't keep recurring.

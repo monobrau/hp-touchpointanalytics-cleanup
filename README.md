@@ -23,7 +23,22 @@ itself is legitimate HP bloatware rather than malware.
   `UninstallString`/`QuietUninstallString`) when available
 - Stops and deletes the service, removes the scheduled tasks, uninstalls the DriverStore package via
   `pnputil`, and removes remaining install folders
+- Optionally (`-RemoveSupportAssistant`) also detects and uninstalls **HP Support Assistant** / **HP
+  Support Solutions Framework** — the parent application that silently redelivers HP Touchpoint
+  Analytics — and cleans up its leftover `HPActiveSupport` registry keys
 - **Dry-run by default** — reports findings without changing anything until `-Delete` is used
+
+## Why HP Touchpoint Analytics keeps coming back
+
+HP Touchpoint Analytics is typically redelivered by one of two mechanisms:
+
+1. **HP Support Assistant** checking for and silently installing HP software updates
+2. **Windows Update**, which can push it as an `SWC\HPAnalytics` "SoftwareComponent" driver package
+
+Running this script without `-RemoveSupportAssistant` removes the current installation but does not
+prevent either delivery mechanism from reinstalling it later. Use `-RemoveSupportAssistant` to also
+remove HP Support Assistant itself; see [Troubleshooting](#troubleshooting) for the Windows Update
+device-blocking option if HP Support Assistant is not the source on a given endpoint.
 
 ## Safety
 
@@ -63,7 +78,7 @@ do not run a stale cached copy from GitHub CDN.
 #maxlength=100000
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $repo = 'monobrau/hp-touchpointanalytics-cleanup'
-$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.0.0"
+$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.1.0"
 $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 & ([ScriptBlock]::Create($script))
 ```
@@ -76,7 +91,7 @@ $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 #maxlength=100000
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $repo = 'monobrau/hp-touchpointanalytics-cleanup'
-$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.0.0"
+$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.1.0"
 $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 & ([ScriptBlock]::Create($script)) -Delete
 ```
@@ -89,12 +104,12 @@ Use this on **Windows only** when the hashbang is not routed to PowerShell:
 #!cmd
 #timeout=120000
 #maxlength=100000
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $url = 'https://raw.githubusercontent.com/monobrau/hp-touchpointanalytics-cleanup/main/Remove-HPTouchpointAnalytics.ps1?v=1.0.0'; $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content; & ([ScriptBlock]::Create($script)) -Delete }"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $url = 'https://raw.githubusercontent.com/monobrau/hp-touchpointanalytics-cleanup/main/Remove-HPTouchpointAnalytics.ps1?v=1.1.0'; $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content; & ([ScriptBlock]::Create($script)) -Delete }"
 ```
 
 For dry-run, remove `-Delete` from the end of the `-Command` block.
 
-Output should begin with `=== HP Touchpoint Analytics Removal v1.0.0 ===`.
+Output should begin with `=== HP Touchpoint Analytics Removal v1.1.0 ===`.
 
 ## Local usage
 
@@ -108,6 +123,9 @@ Output should begin with `=== HP Touchpoint Analytics Removal v1.0.0 ===`.
 # Skip the vendor uninstaller or DriverStore package removal
 .\Remove-HPTouchpointAnalytics.ps1 -Delete -SkipUninstaller
 .\Remove-HPTouchpointAnalytics.ps1 -Delete -SkipDriverPackage
+
+# Also remove HP Support Assistant to stop it from redelivering Touchpoint Analytics
+.\Remove-HPTouchpointAnalytics.ps1 -Delete -RemoveSupportAssistant
 ```
 
 ## Parameters
@@ -117,11 +135,12 @@ Output should begin with `=== HP Touchpoint Analytics Removal v1.0.0 ===`.
 | `-Delete` | off | Remove/uninstall matched service, tasks, driver package, and folders |
 | `-SkipUninstaller` | off | Do not run `TAInstaller.exe` / the registry uninstall string |
 | `-SkipDriverPackage` | off | Do not remove the `hpanalyticscomp.inf` DriverStore package via `pnputil` |
+| `-RemoveSupportAssistant` | off | Also uninstall HP Support Assistant / HP Support Solutions Framework and clean up its leftover registry keys |
 
 ## Example output
 
 ```text
-=== HP Touchpoint Analytics Removal v1.0.0 ===
+=== HP Touchpoint Analytics Removal v1.1.0 ===
 Mode: DRY-RUN
 Running as Administrator: True
 
@@ -147,14 +166,23 @@ Folders would remove: 2
 No changes made. Re-run with -Delete to remove matched items.
 ```
 
+With `-RemoveSupportAssistant`, findings also include lines like:
+
+```text
+[Uninstaller] WOULD RUN : HP Support Assistant (C:\Program Files (x86)\HP\HP Support Framework\UninstallHPSA.exe /s /v/qn UninstallKeepPreferences=FALSE)
+[RegistryKey] WOULD REMOVE : HKLM:\SOFTWARE\WOW6432Node\HP\HPActiveSupport
+```
+
 ## Troubleshooting
 
 - **Command times out in SC:** Increase `#timeout=` (milliseconds).
 - **Actions report FAILED:** Confirm the session is elevated (Administrator). ScreenConnect sessions
   running as the logged-in user are not elevated by default.
-- **Service reappears after a reboot or Windows Update:** HP redelivers this component as a driver
-  update. Re-run the script, or block the `SWC\HPAnalytics` device/driver via device installation
-  restriction policy to prevent recurrence.
+- **Service reappears after a reboot, Windows Update, or HP Support Assistant check:** Re-run with
+  `-RemoveSupportAssistant` to remove the app that redelivers it. If HP Support Assistant is not
+  installed and it still reappears, HP is delivering it as a driver via Windows Update; block the
+  `SWC\HPAnalytics` device ID via device installation restriction policy (GPO or Intune) to prevent
+  recurrence.
 - **`ps: illegal argument`:** The guest is **macOS** (or non-Windows). This script is Windows-only.
 - **Output truncated:** Increase `#maxlength=` or run locally and review full output.
 - **TLS errors:** The SC one-liner sets TLS 1.2 explicitly; ensure the endpoint can reach GitHub.
