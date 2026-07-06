@@ -1,0 +1,411 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Detects and removes the HP Touchpoint Analytics (HP Insights Analytics) service and client software.
+
+.DESCRIPTION
+    Finds the HP Touchpoint Analytics Windows service (HpTouchpointAnalyticsService), its registered
+    uninstall entry, Task Scheduler tasks, published DriverStore package (hpanalyticscomp.inf), and
+    leftover Program Files / ProgramData folders. Runs the vendor uninstaller when present, stops and
+    deletes the service, removes the scheduled tasks and DriverStore package, and cleans up remaining
+    files. Dry-run by default.
+
+.PARAMETER Delete
+    Actually remove/uninstall matched items. Without this switch, only reports findings.
+
+.PARAMETER SkipUninstaller
+    Do not attempt to run the vendor TAInstaller.exe / registry uninstall string.
+
+.PARAMETER SkipDriverPackage
+    Do not remove the published hpanalyticscomp.inf DriverStore package via pnputil.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Delete,
+    [switch]$SkipUninstaller,
+    [switch]$SkipDriverPackage
+)
+
+Set-StrictMode -Off
+$ErrorActionPreference = 'Stop'
+
+$ScriptVersion = '1.0.0'
+
+if ($env:OS -notlike '*Windows*' -and -not $IsWindows) {
+    Write-Output "ERROR: This script supports Windows endpoints only."
+    return
+}
+
+$ServiceNamePattern = 'touchpointanalytics|hptpanalytics'
+$DisplayNamePattern = 'HP\s*Touchpoint\s*Analytics|HP\s*Insights\s*Analytics'
+$TaskNamePattern = 'touchpoint.*analytics|hp.*insights.*analytics'
+$DriverInfNamePattern = 'hpanalyticscomp\.inf'
+$InstallFolderNamePattern = 'touchpoint.*analytics|insights.*analytics'
+
+function Write-Result {
+    param(
+        [string]$Type,
+        [string]$Status,
+        [string]$Path,
+        [string]$Detail = ''
+    )
+
+    $line = "[$Type] $Status : $Path"
+    if ($Detail) {
+        $line += " ($Detail)"
+    }
+
+    Write-Output $line
+}
+
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-TouchpointServices {
+    Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $ServiceNamePattern -or $_.DisplayName -match $DisplayNamePattern }
+}
+
+function Get-TouchpointUninstallEntries {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    foreach ($path in $paths) {
+        Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.DisplayName -match $DisplayNamePattern }
+    }
+}
+
+function Get-TouchpointScheduledTasks {
+    if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        return @()
+    }
+
+    Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match $TaskNamePattern }
+}
+
+function Get-TouchpointDriverPackages {
+    if (-not (Get-Command pnputil.exe -ErrorAction SilentlyContinue)) {
+        return @()
+    }
+
+    $output = & pnputil.exe /enum-drivers 2>$null
+    if (-not $output) {
+        return @()
+    }
+
+    $results = New-Object System.Collections.Generic.List[pscustomobject]
+    $publishedName = $null
+
+    foreach ($line in $output) {
+        if ($line -match '^Published\s+Name\s*:\s*(.+)$') {
+            $publishedName = $Matches[1].Trim()
+        }
+        elseif ($line -match '^Original\s+Name\s*:\s*(.+)$') {
+            $originalName = $Matches[1].Trim()
+            if ($publishedName -and $originalName -match $DriverInfNamePattern) {
+                [void]$results.Add([pscustomobject]@{ PublishedName = $publishedName; OriginalName = $originalName })
+            }
+        }
+    }
+
+    return $results
+}
+
+function Get-TouchpointInstallFolders {
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData) |
+        Where-Object { $_ } | Select-Object -Unique
+
+    $folders = New-Object System.Collections.Generic.List[string]
+
+    foreach ($root in $roots) {
+        $hpRoot = Join-Path $root 'HP'
+        if (-not (Test-Path -LiteralPath $hpRoot)) {
+            continue
+        }
+
+        Get-ChildItem -LiteralPath $hpRoot -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $InstallFolderNamePattern } |
+            ForEach-Object { [void]$folders.Add($_.FullName) }
+    }
+
+    return $folders
+}
+
+function Get-SilentUninstallArguments {
+    param(
+        [string]$Exe,
+        [string]$Arguments
+    )
+
+    if ($Exe -match 'TAInstaller\.exe$') {
+        return '--uninstall --ignore-deployers'
+    }
+
+    if ($Arguments -match '(?i)/quiet|/qn|/silent|/verysilent|/s\b') {
+        return $Arguments
+    }
+
+    return ($Arguments + ' /quiet /norestart').Trim()
+}
+
+function Invoke-UninstallCommandLine {
+    param([string]$CommandLine)
+
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        throw 'Empty uninstall command line'
+    }
+
+    if ($CommandLine -match '^\s*"(?<exe>[^"]+)"\s*(?<args>.*)$') {
+        $exe = $Matches['exe']
+        $arguments = $Matches['args']
+    }
+    elseif ($CommandLine -match '^\s*(?<exe>\S+)\s*(?<args>.*)$') {
+        $exe = $Matches['exe']
+        $arguments = $Matches['args']
+    }
+    else {
+        throw "Unable to parse uninstall command line: $CommandLine"
+    }
+
+    $arguments = Get-SilentUninstallArguments -Exe $exe -Arguments $arguments
+
+    $proc = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+    if ($proc.ExitCode -ne 0) {
+        throw "Uninstaller exited with code $($proc.ExitCode)"
+    }
+}
+
+function Invoke-UninstallEntryAction {
+    param(
+        [object]$Entry,
+        [ref]$Stats
+    )
+
+    $displayName = $Entry.DisplayName
+    $commandLine = if ($Entry.QuietUninstallString) { $Entry.QuietUninstallString } else { $Entry.UninstallString }
+
+    if (-not $Delete) {
+        Write-Result -Type 'Uninstaller' -Status 'WOULD RUN' -Path $displayName -Detail $commandLine
+        $Stats.Value.WouldRunUninstalls++
+        return
+    }
+
+    try {
+        Invoke-UninstallCommandLine -CommandLine $commandLine
+        Write-Result -Type 'Uninstaller' -Status 'RAN' -Path $displayName -Detail $commandLine
+        $Stats.Value.RanUninstalls++
+    }
+    catch {
+        Write-Result -Type 'Uninstaller' -Status 'FAILED' -Path $displayName -Detail $_.Exception.Message
+        $Stats.Value.FailedUninstalls++
+    }
+}
+
+function Invoke-ServiceAction {
+    param(
+        [object]$Service,
+        [ref]$Stats
+    )
+
+    $name = $Service.Name
+
+    if (-not $Delete) {
+        Write-Result -Type 'Service' -Status 'WOULD STOP/DELETE' -Path $name -Detail ("{0}, state {1}" -f $Service.DisplayName, $Service.State)
+        $Stats.Value.WouldRemoveServices++
+        return
+    }
+
+    try {
+        if ($Service.State -eq 'Running') {
+            Stop-Service -Name $name -Force -ErrorAction Stop
+        }
+
+        $scOutput = & sc.exe delete $name 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Result -Type 'Service' -Status 'REMOVED' -Path $name -Detail $Service.DisplayName
+            $Stats.Value.RemovedServices++
+        }
+        else {
+            Write-Result -Type 'Service' -Status 'FAILED' -Path $name -Detail ("sc delete exit {0}: {1}" -f $LASTEXITCODE, ($scOutput -join ' '))
+            $Stats.Value.FailedServices++
+        }
+    }
+    catch {
+        Write-Result -Type 'Service' -Status 'FAILED' -Path $name -Detail $_.Exception.Message
+        $Stats.Value.FailedServices++
+    }
+}
+
+function Invoke-ScheduledTaskAction {
+    param(
+        [object]$Task,
+        [ref]$Stats
+    )
+
+    $path = "$($Task.TaskPath)$($Task.TaskName)"
+
+    if (-not $Delete) {
+        Write-Result -Type 'ScheduledTask' -Status 'WOULD REMOVE' -Path $path
+        $Stats.Value.WouldRemoveTasks++
+        return
+    }
+
+    try {
+        Unregister-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -Confirm:$false -ErrorAction Stop
+        Write-Result -Type 'ScheduledTask' -Status 'REMOVED' -Path $path
+        $Stats.Value.RemovedTasks++
+    }
+    catch {
+        Write-Result -Type 'ScheduledTask' -Status 'FAILED' -Path $path -Detail $_.Exception.Message
+        $Stats.Value.FailedTasks++
+    }
+}
+
+function Invoke-DriverPackageAction {
+    param(
+        [object]$Package,
+        [ref]$Stats
+    )
+
+    if (-not $Delete) {
+        Write-Result -Type 'Driver' -Status 'WOULD REMOVE' -Path $Package.PublishedName -Detail $Package.OriginalName
+        $Stats.Value.WouldRemoveDrivers++
+        return
+    }
+
+    try {
+        $result = & pnputil.exe /delete-driver $Package.PublishedName /uninstall /force 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Result -Type 'Driver' -Status 'REMOVED' -Path $Package.PublishedName -Detail $Package.OriginalName
+            $Stats.Value.RemovedDrivers++
+        }
+        else {
+            Write-Result -Type 'Driver' -Status 'FAILED' -Path $Package.PublishedName -Detail ("pnputil exit {0}: {1}" -f $LASTEXITCODE, ($result -join ' '))
+            $Stats.Value.FailedDrivers++
+        }
+    }
+    catch {
+        Write-Result -Type 'Driver' -Status 'FAILED' -Path $Package.PublishedName -Detail $_.Exception.Message
+        $Stats.Value.FailedDrivers++
+    }
+}
+
+function Invoke-FolderAction {
+    param(
+        [string]$Path,
+        [ref]$Stats
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    if (-not $Delete) {
+        Write-Result -Type 'Folder' -Status 'WOULD REMOVE' -Path $Path
+        $Stats.Value.WouldRemoveFolders++
+        return
+    }
+
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        Write-Result -Type 'Folder' -Status 'REMOVED' -Path $Path
+        $Stats.Value.RemovedFolders++
+    }
+    catch {
+        Write-Result -Type 'Folder' -Status 'FAILED' -Path $Path -Detail $_.Exception.Message
+        $Stats.Value.FailedFolders++
+    }
+}
+
+$isAdmin = Test-IsAdministrator
+$mode = if ($Delete) { 'DELETE' } else { 'DRY-RUN' }
+
+Write-Output "=== HP Touchpoint Analytics Removal v$ScriptVersion ==="
+Write-Output "Mode: $mode"
+Write-Output "Running as Administrator: $isAdmin"
+Write-Output ''
+
+if (-not $isAdmin) {
+    Write-Output 'WARNING: Not running elevated. Service, uninstaller, and driver package actions will likely fail. Re-run as Administrator.'
+    Write-Output ''
+}
+
+$services = @(Get-TouchpointServices)
+$uninstallEntries = if ($SkipUninstaller) { @() } else { @(Get-TouchpointUninstallEntries) }
+$scheduledTasks = @(Get-TouchpointScheduledTasks)
+$driverPackages = if ($SkipDriverPackage) { @() } else { @(Get-TouchpointDriverPackages) }
+$installFolders = @(Get-TouchpointInstallFolders)
+
+Write-Output ("Services found: {0}" -f $services.Count)
+Write-Output ("Uninstall entries found: {0}{1}" -f $uninstallEntries.Count, $(if ($SkipUninstaller) { ' (skipped)' } else { '' }))
+Write-Output ("Scheduled tasks found: {0}" -f $scheduledTasks.Count)
+Write-Output ("DriverStore packages found: {0}{1}" -f $driverPackages.Count, $(if ($SkipDriverPackage) { ' (skipped)' } else { '' }))
+Write-Output ("Install folders found: {0}" -f $installFolders.Count)
+Write-Output ''
+
+if ($services.Count -eq 0 -and $uninstallEntries.Count -eq 0 -and $scheduledTasks.Count -eq 0 -and $driverPackages.Count -eq 0 -and $installFolders.Count -eq 0) {
+    Write-Output 'No HP Touchpoint Analytics components detected on this system.'
+    return
+}
+
+$stats = @{
+    WouldRunUninstalls   = 0
+    RanUninstalls        = 0
+    FailedUninstalls     = 0
+    WouldRemoveServices  = 0
+    RemovedServices      = 0
+    FailedServices       = 0
+    WouldRemoveTasks     = 0
+    RemovedTasks         = 0
+    FailedTasks          = 0
+    WouldRemoveDrivers   = 0
+    RemovedDrivers       = 0
+    FailedDrivers        = 0
+    WouldRemoveFolders   = 0
+    RemovedFolders       = 0
+    FailedFolders        = 0
+}
+
+foreach ($entry in $uninstallEntries) {
+    Invoke-UninstallEntryAction -Entry $entry -Stats ([ref]$stats)
+}
+
+foreach ($service in $services) {
+    Invoke-ServiceAction -Service $service -Stats ([ref]$stats)
+}
+
+foreach ($task in $scheduledTasks) {
+    Invoke-ScheduledTaskAction -Task $task -Stats ([ref]$stats)
+}
+
+foreach ($package in $driverPackages) {
+    Invoke-DriverPackageAction -Package $package -Stats ([ref]$stats)
+}
+
+foreach ($folder in $installFolders) {
+    Invoke-FolderAction -Path $folder -Stats ([ref]$stats)
+}
+
+Write-Output ''
+Write-Output '=== Summary ==='
+if ($Delete) {
+    Write-Output ("Uninstallers run: {0}; failed: {1}" -f $stats.RanUninstalls, $stats.FailedUninstalls)
+    Write-Output ("Services removed: {0}; failed: {1}" -f $stats.RemovedServices, $stats.FailedServices)
+    Write-Output ("Scheduled tasks removed: {0}; failed: {1}" -f $stats.RemovedTasks, $stats.FailedTasks)
+    Write-Output ("Driver packages removed: {0}; failed: {1}" -f $stats.RemovedDrivers, $stats.FailedDrivers)
+    Write-Output ("Folders removed: {0}; failed: {1}" -f $stats.RemovedFolders, $stats.FailedFolders)
+}
+else {
+    Write-Output ("Uninstallers would run: {0}" -f $stats.WouldRunUninstalls)
+    Write-Output ("Services would remove: {0}" -f $stats.WouldRemoveServices)
+    Write-Output ("Scheduled tasks would remove: {0}" -f $stats.WouldRemoveTasks)
+    Write-Output ("Driver packages would remove: {0}" -f $stats.WouldRemoveDrivers)
+    Write-Output ("Folders would remove: {0}" -f $stats.WouldRemoveFolders)
+    Write-Output 'No changes made. Re-run with -Delete to remove matched items.'
+}
