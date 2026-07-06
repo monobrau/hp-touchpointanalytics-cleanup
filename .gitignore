@@ -1,5 +1,6 @@
 # PowerShell
 *.log
+.commitmsg.txt
 
 # OS
 Thumbs.db
