@@ -23,19 +23,25 @@
     Also detect and uninstall HP Support Assistant / HP Support Solutions Framework, the parent
     software that silently redelivers HP Touchpoint Analytics. Off by default because it removes
     more than the analytics telemetry component (driver updates, warranty checks, diagnostics).
+
+.PARAMETER BlockReinstall
+    Add Windows Device Installation Restrictions to block HP Touchpoint Analytics software-component
+    packages from reinstalling via Windows Update (SWC\HPAnalytics and SWC\HPA000C). Requires
+    elevation. When combined with -Delete, also enables -RemoveSupportAssistant automatically.
 #>
 [CmdletBinding()]
 param(
     [switch]$Delete,
     [switch]$SkipUninstaller,
     [switch]$SkipDriverPackage,
-    [switch]$RemoveSupportAssistant
+    [switch]$RemoveSupportAssistant,
+    [switch]$BlockReinstall
 )
 
 Set-StrictMode -Off
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 
 if ($env:OS -notlike '*Windows*' -and -not $IsWindows) {
     Write-Output "ERROR: This script supports Windows endpoints only."
@@ -54,6 +60,114 @@ $HPSARegistryKeys = @(
     'HKLM:\SOFTWARE\HP\HPActiveSupport',
     'HKLM:\SOFTWARE\Hewlett-Packard\HPActiveSupport'
 )
+$BlockedDeviceIds = @(
+    'SWC\HPAnalytics',
+    'SWC\HPA000C'
+)
+$DeviceInstallRestrictionsKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
+$DeviceInstallDenyKey = Join-Path $DeviceInstallRestrictionsKey 'DenyDeviceIDs'
+
+if ($BlockReinstall -and $Delete) {
+    $RemoveSupportAssistant = $true
+}
+
+function Get-BlockedDeviceInstallIds {
+    if (-not (Test-Path -LiteralPath $DeviceInstallDenyKey)) {
+        return @()
+    }
+
+    $existing = Get-ItemProperty -Path $DeviceInstallDenyKey -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        return @()
+    }
+
+    $present = New-Object System.Collections.Generic.List[string]
+    foreach ($property in $existing.PSObject.Properties) {
+        if ($property.Name -match '^(PSPath|PSParentPath|PSChildName|PSDrive|PSProvider)$') {
+            continue
+        }
+
+        $value = [string]$property.Value
+        if ($value) {
+            [void]$present.Add($value)
+        }
+    }
+
+    return $present
+}
+
+function Get-MissingBlockedDeviceInstallIds {
+    $present = @(Get-BlockedDeviceInstallIds)
+    $BlockedDeviceIds | Where-Object { $present -notcontains $_ }
+}
+
+function Invoke-DeviceInstallBlockAction {
+    param([ref]$Stats)
+
+    $missing = @(Get-MissingBlockedDeviceInstallIds)
+    if ($missing.Count -eq 0 -and (Test-Path -LiteralPath $DeviceInstallRestrictionsKey)) {
+        $enabled = Get-ItemProperty -Path $DeviceInstallRestrictionsKey -Name DenyDeviceIDs -ErrorAction SilentlyContinue
+        if ($enabled -and $enabled.DenyDeviceIDs -eq 1) {
+            if (-not $Delete) {
+                Write-Result -Type 'DeviceBlock' -Status 'ALREADY SET' -Path $DeviceInstallRestrictionsKey -Detail ($BlockedDeviceIds -join ', ')
+            }
+            return
+        }
+    }
+
+    if (-not $Delete) {
+        foreach ($deviceId in $missing) {
+            Write-Result -Type 'DeviceBlock' -Status 'WOULD ADD' -Path $DeviceInstallDenyKey -Detail $deviceId
+            $Stats.Value.WouldAddDeviceBlocks++
+        }
+
+        if ($missing.Count -gt 0) {
+            Write-Result -Type 'DeviceBlock' -Status 'WOULD ENABLE' -Path $DeviceInstallRestrictionsKey -Detail 'DenyDeviceIDs=1; DenyDeviceIDsRetroactive=1'
+            $Stats.Value.WouldEnableDeviceBlockPolicy++
+        }
+        return
+    }
+
+    try {
+        if (-not (Test-Path -LiteralPath $DeviceInstallRestrictionsKey)) {
+            New-Item -Path $DeviceInstallRestrictionsKey -Force | Out-Null
+        }
+
+        New-ItemProperty -Path $DeviceInstallRestrictionsKey -Name DenyDeviceIDs -PropertyType DWord -Value 1 -Force | Out-Null
+        New-ItemProperty -Path $DeviceInstallRestrictionsKey -Name DenyDeviceIDsRetroactive -PropertyType DWord -Value 1 -Force | Out-Null
+
+        if (-not (Test-Path -LiteralPath $DeviceInstallDenyKey)) {
+            New-Item -Path $DeviceInstallDenyKey -Force | Out-Null
+        }
+
+        $nextIndex = 1
+        if (Test-Path -LiteralPath $DeviceInstallDenyKey) {
+            $props = Get-ItemProperty -Path $DeviceInstallDenyKey -ErrorAction SilentlyContinue
+            if ($props) {
+                $numericNames = $props.PSObject.Properties |
+                    Where-Object { $_.Name -match '^\d+$' } |
+                    ForEach-Object { [int]$_.Name }
+                if ($numericNames) {
+                    $nextIndex = (($numericNames | Measure-Object -Maximum).Maximum + 1)
+                }
+            }
+        }
+
+        foreach ($deviceId in $missing) {
+            New-ItemProperty -Path $DeviceInstallDenyKey -Name ([string]$nextIndex) -PropertyType String -Value $deviceId -Force | Out-Null
+            Write-Result -Type 'DeviceBlock' -Status 'ADDED' -Path $DeviceInstallDenyKey -Detail $deviceId
+            $Stats.Value.AddedDeviceBlocks++
+            $nextIndex++
+        }
+
+        Write-Result -Type 'DeviceBlock' -Status 'ENABLED' -Path $DeviceInstallRestrictionsKey -Detail 'DenyDeviceIDs=1; DenyDeviceIDsRetroactive=1'
+        $Stats.Value.EnabledDeviceBlockPolicy++
+    }
+    catch {
+        Write-Result -Type 'DeviceBlock' -Status 'FAILED' -Path $DeviceInstallRestrictionsKey -Detail $_.Exception.Message
+        $Stats.Value.FailedDeviceBlocks++
+    }
+}
 
 function Write-Result {
     param(
@@ -459,11 +573,17 @@ if ($RemoveSupportAssistant) {
     Write-Output ("HP Support Assistant uninstall entries found: {0}" -f $hpsaUninstallEntries.Count)
     Write-Output ("HP Support Assistant leftover registry keys found: {0}" -f $hpsaRegistryKeys.Count)
 }
+if ($BlockReinstall) {
+    Write-Output ("Missing Windows Update device blocks: {0}" -f (@(Get-MissingBlockedDeviceInstallIds).Count))
+    if ($Delete) {
+        Write-Output 'BlockReinstall: -RemoveSupportAssistant is enabled automatically with -Delete.'
+    }
+}
 Write-Output ''
 
 $nothingFound = $services.Count -eq 0 -and $uninstallEntries.Count -eq 0 -and $scheduledTasks.Count -eq 0 `
     -and $driverPackages.Count -eq 0 -and $installFolders.Count -eq 0 -and $hpsaUninstallEntries.Count -eq 0 `
-    -and $hpsaUninstallerPaths.Count -eq 0 -and $hpsaRegistryKeys.Count -eq 0
+    -and $hpsaUninstallerPaths.Count -eq 0 -and $hpsaRegistryKeys.Count -eq 0 -and -not $BlockReinstall
 
 if ($nothingFound) {
     Write-Output 'No HP Touchpoint Analytics components detected on this system.'
@@ -489,6 +609,11 @@ $stats = @{
     WouldRemoveRegistryKeys = 0
     RemovedRegistryKeys     = 0
     FailedRegistryKeys      = 0
+    WouldAddDeviceBlocks    = 0
+    AddedDeviceBlocks       = 0
+    FailedDeviceBlocks      = 0
+    WouldEnableDeviceBlockPolicy = 0
+    EnabledDeviceBlockPolicy     = 0
 }
 
 foreach ($entry in $uninstallEntries) {
@@ -527,6 +652,10 @@ if ($RemoveSupportAssistant) {
     }
 }
 
+if ($BlockReinstall) {
+    Invoke-DeviceInstallBlockAction -Stats ([ref]$stats)
+}
+
 Write-Output ''
 Write-Output '=== Summary ==='
 if ($Delete) {
@@ -538,6 +667,10 @@ if ($Delete) {
     if ($RemoveSupportAssistant) {
         Write-Output ("HP Support Assistant registry keys removed: {0}; failed: {1}" -f $stats.RemovedRegistryKeys, $stats.FailedRegistryKeys)
     }
+    if ($BlockReinstall) {
+        Write-Output ("Device install blocks added: {0}; failed: {1}" -f $stats.AddedDeviceBlocks, $stats.FailedDeviceBlocks)
+        Write-Output ("Device install restriction policy enabled: {0}" -f $stats.EnabledDeviceBlockPolicy)
+    }
 }
 else {
     Write-Output ("Uninstallers would run: {0}" -f $stats.WouldRunUninstalls)
@@ -547,6 +680,10 @@ else {
     Write-Output ("Folders would remove: {0}" -f $stats.WouldRemoveFolders)
     if ($RemoveSupportAssistant) {
         Write-Output ("HP Support Assistant registry keys would remove: {0}" -f $stats.WouldRemoveRegistryKeys)
+    }
+    if ($BlockReinstall) {
+        Write-Output ("Device install blocks would add: {0}" -f $stats.WouldAddDeviceBlocks)
+        Write-Output ("Device install restriction policy would enable: {0}" -f $stats.WouldEnableDeviceBlockPolicy)
     }
     Write-Output 'No changes made. Re-run with -Delete to remove matched items.'
 }

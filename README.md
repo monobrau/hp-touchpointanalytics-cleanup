@@ -26,6 +26,8 @@ itself is legitimate HP bloatware rather than malware.
 - Optionally (`-RemoveSupportAssistant`) also detects and uninstalls **HP Support Assistant** / **HP
   Support Solutions Framework** — the parent application that silently redelivers HP Touchpoint
   Analytics — and cleans up its leftover `HPActiveSupport` registry keys
+- Optionally (`-BlockReinstall`) adds Windows Device Installation Restrictions for `SWC\HPAnalytics` and
+  `SWC\HPA000C` to block Windows Update redelivery; with `-Delete`, also enables `-RemoveSupportAssistant`
 - **Dry-run by default** — reports findings without changing anything until `-Delete` is used
 
 ## Why HP Touchpoint Analytics keeps coming back
@@ -36,9 +38,9 @@ HP Touchpoint Analytics is typically redelivered by one of two mechanisms:
 2. **Windows Update**, which can push it as an `SWC\HPAnalytics` "SoftwareComponent" driver package
 
 Running this script without `-RemoveSupportAssistant` removes the current installation but does not
-prevent either delivery mechanism from reinstalling it later. Use `-RemoveSupportAssistant` to also
-remove HP Support Assistant itself; see [Troubleshooting](#troubleshooting) for the Windows Update
-device-blocking option if HP Support Assistant is not the source on a given endpoint.
+prevent either delivery mechanism from reinstalling it later. Use `-Delete -BlockReinstall` for the
+strongest local cleanup (removal, Windows Update device block, and automatic `-RemoveSupportAssistant`).
+See [Troubleshooting](#troubleshooting) for manual GPO/Intune options.
 
 ## Safety
 
@@ -78,7 +80,7 @@ do not run a stale cached copy from GitHub CDN.
 #maxlength=100000
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $repo = 'monobrau/hp-touchpointanalytics-cleanup'
-$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.1.0"
+$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.2.0"
 $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 & ([ScriptBlock]::Create($script))
 ```
@@ -91,7 +93,7 @@ $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 #maxlength=100000
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $repo = 'monobrau/hp-touchpointanalytics-cleanup'
-$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.1.0"
+$url = "https://raw.githubusercontent.com/$repo/main/Remove-HPTouchpointAnalytics.ps1?v=1.2.0"
 $script = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
 & ([ScriptBlock]::Create($script)) -Delete
 ```
@@ -109,7 +111,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { [Net.ServicePoin
 
 For dry-run, remove `-Delete` from the end of the `-Command` block.
 
-Output should begin with `=== HP Touchpoint Analytics Removal v1.1.0 ===`.
+Output should begin with `=== HP Touchpoint Analytics Removal v1.2.0 ===`.
 
 ## Local usage
 
@@ -126,6 +128,9 @@ Output should begin with `=== HP Touchpoint Analytics Removal v1.1.0 ===`.
 
 # Also remove HP Support Assistant to stop it from redelivering Touchpoint Analytics
 .\Remove-HPTouchpointAnalytics.ps1 -Delete -RemoveSupportAssistant
+
+# Remove, block Windows Update redelivery, and auto-enable -RemoveSupportAssistant
+.\Remove-HPTouchpointAnalytics.ps1 -Delete -BlockReinstall
 ```
 
 ## Parameters
@@ -136,11 +141,12 @@ Output should begin with `=== HP Touchpoint Analytics Removal v1.1.0 ===`.
 | `-SkipUninstaller` | off | Do not run `TAInstaller.exe` / the registry uninstall string |
 | `-SkipDriverPackage` | off | Do not remove the `hpanalyticscomp.inf` DriverStore package via `pnputil` |
 | `-RemoveSupportAssistant` | off | Also uninstall HP Support Assistant / HP Support Solutions Framework and clean up its leftover registry keys |
+| `-BlockReinstall` | off | Block `SWC\HPAnalytics` / `SWC\HPA000C` via Device Installation Restrictions; with `-Delete`, also enables `-RemoveSupportAssistant` |
 
 ## Example output
 
 ```text
-=== HP Touchpoint Analytics Removal v1.1.0 ===
+=== HP Touchpoint Analytics Removal v1.2.0 ===
 Mode: DRY-RUN
 Running as Administrator: True
 
@@ -179,10 +185,9 @@ With `-RemoveSupportAssistant`, findings also include lines like:
 - **Actions report FAILED:** Confirm the session is elevated (Administrator). ScreenConnect sessions
   running as the logged-in user are not elevated by default.
 - **Service reappears after a reboot, Windows Update, or HP Support Assistant check:** Re-run with
-  `-RemoveSupportAssistant` to remove the app that redelivers it. If HP Support Assistant is not
-  installed and it still reappears, HP is delivering it as a driver via Windows Update; block the
-  `SWC\HPAnalytics` device ID via device installation restriction policy (GPO or Intune) to prevent
-  recurrence.
+  `-Delete -BlockReinstall`. If HP Support Assistant is not installed and it still reappears, HP is
+  delivering it as a driver via Windows Update; the script's `-BlockReinstall` sets local Device
+  Installation Restrictions, or block the `SWC\HPAnalytics` device ID via GPO/Intune fleet-wide.
 - **`ps: illegal argument`:** The guest is **macOS** (or non-Windows). This script is Windows-only.
 - **Output truncated:** Increase `#maxlength=` or run locally and review full output.
 - **TLS errors:** The SC one-liner sets TLS 1.2 explicitly; ensure the endpoint can reach GitHub.
